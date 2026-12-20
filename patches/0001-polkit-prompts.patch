@@ -1,0 +1,398 @@
+diff --git a/QuickAuthDialog.cpp b/QuickAuthDialog.cpp
+index ca430b1..fa4c7d1 100644
+--- a/QuickAuthDialog.cpp
++++ b/QuickAuthDialog.cpp
+@@ -15,6 +15,7 @@
+ #include <KRuntimePlatform>
+ #include <KUser>
+
++#include <QMetaMethod>
+ #include <QQmlApplicationEngine>
+ #include <QQmlContext>
+ #include <QQuickWindow>
+@@ -104,7 +105,12 @@ PolkitQt1::Identity QuickAuthDialog::adminUserSelected() const
+
+ void QuickAuthDialog::authenticationFailure()
+ {
+-    QTimer::singleShot(0, m_theDialog, SLOT(authenticationFailure()));
++    if (m_theDialog->metaObject()->indexOfMethod("request(QString,bool)") >= 0) {
++        // Reset the desktop request before the listener starts a new session.
++        QMetaObject::invokeMethod(m_theDialog, "authenticationFailure");
++    } else {
++        QTimer::singleShot(0, m_theDialog, SLOT(authenticationFailure()));
++    }
+ }
+
+ void QuickAuthDialog::show()
+@@ -120,9 +126,16 @@ void QuickAuthDialog::hide()
+     QTimer::singleShot(0, m_theDialog, SLOT(hide()));
+ }
+
+-void QuickAuthDialog::request([[maybe_unused]] const QString &request, [[maybe_unused]] bool echo)
++void QuickAuthDialog::request(const QString &request, bool echo)
+ {
+-    QTimer::singleShot(0, m_theDialog, SLOT(request()));
++    const auto *metaObject = m_theDialog->metaObject();
++    const int method = metaObject->indexOfMethod("request(QString,bool)");
++    if (method >= 0) {
++        metaObject->method(method).invoke(m_theDialog, request, echo);
++    } else {
++        // Mobile and mediacenter still use the argumentless request handler.
++        QTimer::singleShot(0, m_theDialog, SLOT(request()));
++    }
+ }
+
+ #include "moc_QuickAuthDialog.cpp"
+diff --git a/policykitlistener.cpp b/policykitlistener.cpp
+index 0fc8b51..78f8e5c 100644
+--- a/policykitlistener.cpp
++++ b/policykitlistener.cpp
+@@ -98,7 +98,7 @@ void PolicyKitListener::initiateAuthentication(const QString &actionId,
+     m_identities = identities;
+     m_cookie = cookie;
+     m_result = result;
+-    m_session.clear();
++    m_gainedAuthorization = false;
+
+     m_inProgress = true;
+
+@@ -169,6 +169,19 @@ void PolicyKitListener::tryAgain()
+     }
+ }
+
++void PolicyKitListener::clearSession(bool cancel)
++{
++    if (m_session) {
++        m_session->disconnect(this);
++        if (cancel) {
++            // A cancelled session emits completed(false) synchronously.
++            m_session->cancel();
++        }
++        m_session->deleteLater();
++        m_session.clear();
++    }
++}
++
+ void PolicyKitListener::finishObtainPrivilege()
+ {
+     qDebug() << "Finishing obtaining privileges";
+@@ -182,28 +195,21 @@ void PolicyKitListener::finishObtainPrivilege()
+         m_dialog.data()->authenticationFailure();
+
+         if (m_numTries < 3) {
+-            m_session.data()->deleteLater();
+-
+             tryAgain();
+             return;
+         }
+     }
+
+-    if (!m_session.isNull()) {
+-        m_session.data()->result()->setCompleted();
+-        m_session.data()->deleteLater();
+-    } else {
+-        m_result->setCompleted();
+-    }
+-
+     if (!m_dialog.isNull()) {
++        m_dialog->disconnect(this);
+         m_dialog.data()->hide();
+         m_dialog.data()->deleteLater();
++        m_dialog.clear();
+     }
+
+     m_inProgress = false;
+-
+     qDebug() << "Finish obtain authorization:" << m_gainedAuthorization;
++    m_result->setCompleted();
+ }
+
+ bool PolicyKitListener::initiateAuthenticationFinish()
+@@ -214,9 +220,13 @@ bool PolicyKitListener::initiateAuthenticationFinish()
+
+ void PolicyKitListener::cancelAuthentication()
+ {
++    if (!m_inProgress) {
++        return;
++    }
+     qDebug() << "Cancelling authentication";
+
+     m_wasCancelled = true;
++    clearSession(/*cancel=*/true);
+     finishObtainPrivilege();
+ }
+
+@@ -234,6 +244,7 @@ void PolicyKitListener::completed(bool gainedAuthorization)
+
+     m_gainedAuthorization = gainedAuthorization;
+
++    clearSession(/*cancel=*/false);
+     finishObtainPrivilege();
+ }
+
+@@ -265,22 +276,13 @@ void PolicyKitListener::dialogAccepted()
+ void PolicyKitListener::dialogCanceled()
+ {
+     qDebug() << "Dialog cancelled";
+-
+-    m_wasCancelled = true;
+-    if (!m_session.isNull()) {
+-        m_session.data()->cancel();
+-    }
+-
+-    finishObtainPrivilege();
++    cancelAuthentication();
+ }
+
+ void PolicyKitListener::userSelected()
+ {
+     m_selectedUser = m_dialog.data()->adminUserSelected();
+-    // If some user is selected we must destroy existing session
+-    if (!m_session.isNull()) {
+-        m_session.data()->deleteLater();
+-    }
++    clearSession(/*cancel=*/true);
+     tryAgain();
+ }
+
+diff --git a/policykitlistener.h b/policykitlistener.h
+index 339cf52..45d99aa 100644
+--- a/policykitlistener.h
++++ b/policykitlistener.h
+@@ -69,6 +69,7 @@ private Q_SLOTS:
+     void userSelected();
+
+ private:
++    void clearSession(bool cancel);
+     void handleParentWindow(const QString &action, const QString &handle);
+     void handleWaylandActivation(const QString &action, const QString &token);
+ };
+diff --git a/qml/QuickAuthDialog.qml b/qml/QuickAuthDialog.qml
+index 9995625..4a39968 100644
+--- a/qml/QuickAuthDialog.qml
++++ b/qml/QuickAuthDialog.qml
+@@ -15,12 +15,9 @@ Kirigami.AbstractApplicationWindow {
+     id: root
+     title: i18n("Authentication Required")
+
+-    maximumHeight: intendedWindowHeight
+-    minimumHeight: intendedWindowHeight
+     minimumWidth: intendedWindowWidth
+     maximumWidth: intendedWindowWidth
+     width: intendedWindowWidth
+-    height: intendedWindowHeight
+
+     property alias password: passwordField.text
+     property alias inlineMessageType: inlineMessage.type
+@@ -31,7 +28,9 @@ Kirigami.AbstractApplicationWindow {
+     property alias identitiesCurrentIndex: identitiesSwitchButton.currentIndex
+     property alias selectedIdentity: identitiesSwitchButton.currentValue
+
+-    property bool waitingForAuthentication: false
++    property string promptText
++    property bool echoResponse: false
++    property bool hasRequestedInput: false
+
+     // passed in by QuickAuthDialog.cpp
+     property string mainText
+@@ -45,66 +44,103 @@ Kirigami.AbstractApplicationWindow {
+     signal reject()
+     signal userSelected()
+
+-    onSelectedIdentityChanged: userSelected()
++    onSelectedIdentityChanged: {
++        clearConversation()
++        userSelected()
++    }
+
+-    onAccept: {
+-        waitingForAuthentication = true;
+-        // disable password field while password is being checked
+-        if (passwordField.text !== "") {
+-            passwordField.enabled = false;
++    function submit() {
++        if (!passwordField.enabled) {
++            return
+         }
++        // Consume the request before handing the answer to the listener.
++        promptText = ""
++        inlineMessage.text = ""
++        passwordField.showPassword = false
++        accept()
++        passwordField.clear()
+     }
+
+     Shortcut {
+-        sequence: StandardKey.Cancel
+-        onActivated: root.reject()
++        sequences: [StandardKey.Cancel]
++        onActivated: root.cancel()
+     }
+
+-    function rejectPassword() {
++    function clearRequest() {
++        promptText = ""
++        echoResponse = false
++        passwordField.showPassword = false
+         passwordField.clear()
+-        passwordField.enabled = true
+-        passwordField.focus = true
+-        waitingForAuthentication = false
+-        rejectPasswordAnim.start();
++    }
++
++    function clearConversation() {
++        clearRequest()
++        inlineMessage.text = ""
++        hasRequestedInput = false
++    }
++
++    function cancel() {
++        clearConversation()
++        reject()
+     }
+
+     function authenticationFailure() {
+-        inlineMessage.type = Kirigami.MessageType.Error;
+-        inlineMessage.text = i18n("Authentication failure, please try again.");
+-        rejectPassword()
++        clearRequest()
++        hasRequestedInput = false
++        if (inlineMessage.type !== Kirigami.MessageType.Error || inlineMessage.text.length === 0) {
++            inlineMessage.type = Kirigami.MessageType.Error
++            inlineMessage.text = i18n("Authentication failure, please try again.")
++        }
++        rejectPasswordAnim.start()
+     }
+
+-    function request() {
+-        if (passwordField.text !== "" && waitingForAuthentication) {
+-            rejectPassword()
++    function request(prompt: string, echo: bool): void {
++        clearRequest()
++        // PAM notices don't say which request they belong to.
++        if (hasRequestedInput) {
++            inlineMessage.text = ""
+         }
++        hasRequestedInput = true
++        echoResponse = echo
++        promptText = prompt.trim().length > 0 ? prompt : (echo ? i18n("Response:") : i18n("Password:"))
+     }
+
+     readonly property real intendedWindowWidth: Kirigami.Units.gridUnit * 35
+-    // HACK: Window doesn't seem to automatically update height from binding, so manually set the height value
+-    readonly property real intendedWindowHeight: column.implicitHeight + column.anchors.topMargin + column.anchors.bottomMargin;
+-    onIntendedWindowHeightChanged: {
+-        minimumHeight = intendedWindowHeight;
+-        height = intendedWindowHeight;
++    readonly property int intendedWindowHeight: Math.ceil(column.implicitHeight + column.anchors.topMargin + column.anchors.bottomMargin)
++
++    function resizeToContent() {
++        // Keep the size hints valid while switching between fixed heights.
++        maximumHeight = Math.max(maximumHeight, intendedWindowHeight)
++        minimumHeight = intendedWindowHeight
+         maximumHeight = intendedWindowHeight
++        height = intendedWindowHeight
++    }
++
++    Component.onCompleted: resizeToContent()
++    onIntendedWindowHeightChanged: Qt.callLater(resizeToContent)
++    onHeightChanged: {
++        // A Wayland configure can arrive with the size from before the request.
++        if (height < minimumHeight) {
++            Qt.callLater(resizeToContent)
++        }
+     }
+
+     onActiveChanged: {
+-        if (active) {
++        if (active && passwordField.enabled) {
+             // immediately focus on password field when window is focused
+             passwordField.forceActiveFocus();
+         }
+     }
+
+     onVisibleChanged: {
+-        if (visible) {
++        if (visible && passwordField.enabled) {
+             // immediately focus on password field on load
+             passwordField.forceActiveFocus();
+-        } else {
+-            // reject on close
+-            root.reject();
++        } else if (!visible) {
++            clearConversation()
+         }
+     }
++    onClosing: root.cancel()
+
+     // add separator to window decorations
+     Kirigami.Separator {
+@@ -115,7 +151,7 @@ Kirigami.AbstractApplicationWindow {
+
+     RejectPasswordAnimation {
+         id: rejectPasswordAnim
+-        target: column
++        target: passwordField
+     }
+
+     // dialog contents
+@@ -178,11 +214,39 @@ Kirigami.AbstractApplicationWindow {
+                     visible: text.length !== 0
+                 }
+
++                QQC2.Label {
++                    Layout.fillWidth: true
++                    visible: root.promptText.length > 0
++                    text: root.promptText
++                    textFormat: Text.PlainText
++                    wrapMode: Text.Wrap
++                }
++
+                 Kirigami.PasswordField {
+                     id: passwordField
+                     Layout.fillWidth: true
+-                    onAccepted: root.accept()
+-                    placeholderText: i18n("Password…")
++                    visible: root.promptText.length > 0
++                    enabled: visible
++                    onEnabledChanged: {
++                        if (enabled) {
++                            forceActiveFocus()
++                        }
++                    }
++                    Keys.onReturnPressed: event => event.accepted = event.isAutoRepeat
++                    Keys.onEnterPressed: event => event.accepted = event.isAutoRepeat
++                    onAccepted: root.submit()
++                    placeholderText: ""
++                    Accessible.name: root.promptText
++                    echoMode: root.echoResponse || showPassword ? TextInput.Normal : TextInput.Password
++                    // Replace the inherited action, whose label assumes a password.
++                    Component.onCompleted: rightActions = [revealAction]
++                    Kirigami.Action {
++                        id: revealAction
++                        text: passwordField.showPassword ? i18n("Hide input") : i18n("Show input")
++                        icon.name: passwordField.showPassword ? "password-show-off" : "password-show-on"
++                        visible: !root.echoResponse
++                        onTriggered: passwordField.showPassword = !passwordField.showPassword
++                    }
+                 }
+
+                 RowLayout {
+@@ -205,13 +269,14 @@ Kirigami.AbstractApplicationWindow {
+                     QQC2.Button {
+                         text: i18n("OK")
+                         icon.name: "dialog-ok"
+-                        onClicked: root.accept()
++                        enabled: passwordField.enabled
++                        onClicked: root.submit()
+                     }
+
+                     QQC2.Button {
+                         text: i18n("Cancel")
+                         icon.name: "dialog-cancel"
+-                        onClicked: root.reject()
++                        onClicked: root.cancel()
+                     }
+                 }
+             }

@@ -1,0 +1,3 @@
+#%PAM-1.0
+auth required /usr/local/lib/security/pam_polkit_lab.so
+account required pam_permit.so

@@ -1,0 +1,15 @@
+#!/bin/bash
+set -euo pipefail
+session=$(loginctl show-user lab --property=Display --value)
+[[ -n "$session" ]]
+[[ $(loginctl show-session "$session" --property=Type --value) = wayland ]]
+[[ $(loginctl show-session "$session" --property=Active --value) = yes ]]
+as_lab=(runuser -u lab -- env XDG_RUNTIME_DIR="/run/user/$(id -u lab)")
+# KSplash exits successfully after Plasma Shell signals that the desktop is ready.
+"${as_lab[@]}" systemctl --user is-active --quiet plasma-ksplash.service
+"${as_lab[@]}" busctl --user --acquired --list | awk '
+    $1 == "org.kde.plasmashell" { desktop = 1 }
+    $1 == "org.kde.polkit-kde-authentication-agent-1" { agent = 1 }
+    END { exit !(desktop && agent) }
+'
+printf 'desktop-ready\n'

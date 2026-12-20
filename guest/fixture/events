@@ -1,0 +1,4 @@
+#!/bin/sh
+set -eu
+file=/run/polkit-lab/events
+test ! -f "$file" || cat "$file"

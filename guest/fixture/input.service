@@ -1,0 +1,7 @@
+[Unit]
+Description=Load the disposable lab input disk before Plasma starts
+
+[Service]
+Type=oneshot
+ExecStart=/opt/polkit-lab/input
+RemainAfterExit=yes

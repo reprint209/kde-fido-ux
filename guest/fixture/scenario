@@ -1,0 +1,12 @@
+#!/bin/bash
+set -euo pipefail
+case "${1:-}" in
+    fallback|pin-touch|password) ;;
+    *) printf 'Choose fallback, pin-touch, or password.\n' >&2; exit 2 ;;
+esac
+state=/run/polkit-lab
+if [[ -e "$state/advance" ]]; then
+    unlink "$state/advance"
+fi
+: > "$state/events"
+printf '%s\n' "$1" > "$state/mode"

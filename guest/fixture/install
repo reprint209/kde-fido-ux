@@ -1,0 +1,39 @@
+#!/bin/bash
+set -euo pipefail
+
+if ! read -r inside_uid outside_uid _ < /proc/self/uid_map ||
+    [[ $EUID != 0 || ${1:-} != --build-image || $inside_uid != 0 || $outside_uid == 0 ]] ||
+    ! systemd-detect-virt --quiet --container; then
+    printf 'Run this installer only during the rootless Podman guest image build.\n' >&2
+    exit 1
+fi
+
+cd /opt/polkit-lab
+install -d /etc/sddm.conf.d /etc/systemd/system/sddm.service.d /usr/local/lib/security
+install -m 0644 sddm.conf /etc/sddm.conf.d/10-lab.conf
+install -m 0644 sddm-input.conf /etc/systemd/system/sddm.service.d/10-lab-input.conf
+install -m 0644 action.policy /usr/share/polkit-1/actions/org.kde.fido-lab.policy
+install -m 0644 polkit-1 /etc/pam.d/polkit-1
+install -Dm0644 polkit-helper.conf /etc/systemd/system/polkit-agent-helper@.service.d/10-lab-state.conf
+install -m 0644 input.service /etc/systemd/system/polkit-lab-input.service
+install -Dm0644 plasma-ksplash.conf /etc/systemd/user/plasma-ksplash.service.d/10-lab-ready.conf
+chmod 0755 check events input ready scenario
+cc -Wall -Wextra -Werror -fPIC -shared -o /usr/local/lib/security/pam_polkit_lab.so pam.c -lpam
+
+useradd -m -s /bin/bash lab
+# Allow SDDM's guest-only autologin, with no usable account password.
+usermod -p '*' lab
+install -d -o lab -g lab /home/lab/.config
+printf '[Daemon]\nAutolock=false\nLockOnResume=false\n' > /home/lab/.config/kscreenlockerrc
+chown lab:lab /home/lab/.config/kscreenlockerrc
+printf 'LANG=C.UTF-8\n' > /etc/locale.conf
+printf 'polkit-lab\n' > /etc/hostname
+printf 'LABEL=POLKITLAB / ext4 defaults 0 1\n' > /etc/fstab
+systemctl enable sddm.service
+systemctl set-default graphical.target
+
+kernel=(/usr/lib/modules/*/vmlinuz)
+version=${kernel[0]%/vmlinuz}
+install -Dm0644 "${kernel[0]}" /boot/vmlinuz-linux
+mkinitcpio -k "${version##*/}" -c /opt/polkit-lab/mkinitcpio.conf -g /boot/initramfs-linux.img
+pacman -Q > /opt/polkit-lab/packages

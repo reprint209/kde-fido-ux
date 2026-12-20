@@ -1,0 +1,17 @@
+FROM docker.io/library/archlinux@sha256:3dde0fca7dc76d464db92f9efeeb5a2d0559719c94b7dbb646b52f73fc1bff5e AS arch
+ARG ARCH_MIRROR=https://archive.archlinux.org/repos/2026/12/19
+RUN printf 'Server = %s/$repo/os/$arch\n' "$ARCH_MIRROR" > /etc/pacman.d/mirrorlist && \
+    sed '/^DownloadUser/d' /etc/pacman.conf > /etc/pacman.lab && \
+    mv /etc/pacman.lab /etc/pacman.conf
+
+FROM arch AS qemu
+RUN pacman -Syu --noconfirm qemu-system-x86 qemu-img \
+    qemu-hw-display-virtio-gpu qemu-hw-display-virtio-vga && pacman -Scc --noconfirm
+
+FROM arch AS guest
+RUN pacman -Syu --noconfirm --needed base gcc linux mkinitcpio \
+    'plasma-workspace=6.8.4-1' 'polkit-kde-agent=6.8.4-1' \
+    plasma-desktop sddm xorg-server ttf-dejavu \
+    qemu-guest-agent python libfido2 pam pam-u2f usbip && pacman -Scc --noconfirm
+COPY fixture/ /opt/polkit-lab/
+RUN /bin/bash /opt/polkit-lab/install --build-image

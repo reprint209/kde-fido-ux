@@ -1,0 +1,8 @@
+#!/bin/bash
+set -euo pipefail
+test "$(id -un)" = lab
+# Strip the PID and parenthesized comm; the array starts at proc stat field 3.
+read -r stat < "/proc/$$/stat"
+read -ra fields <<< "${stat##*) }"
+exec pkcheck --action-id org.kde.fido-lab.challenge \
+    --allow-user-interaction --process "$$,${fields[19]},$UID"
